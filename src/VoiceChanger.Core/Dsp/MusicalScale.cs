@@ -132,8 +132,8 @@ public static class MusicalScale
             throw new ArgumentException("The scale must contain at least one note.", nameof(mask));
         }
 
-        // Sizes in semitones, the usual one first.
-        int[] sizes = interval switch
+        // Sizes in semitones, the usual one first (constant data: no allocation on the audio thread).
+        ReadOnlySpan<int> sizes = interval switch
         {
             HarmonyInterval.Off => [0],
             HarmonyInterval.ThirdAbove => [4, 3],
@@ -162,16 +162,21 @@ public static class MusicalScale
             }
         }
 
-        // The nearest scale note to the usual size, but never the melody note itself.
+        // The nearest scale note to the usual size (the wider one first), but never the melody note itself.
         int wanted = melody + sizes[0];
+        int outward = Math.Sign(sizes[0]);
         for (int distance = 1; distance <= 12; distance++)
         {
-            foreach (int candidate in new[] { wanted + distance * Math.Sign(sizes[0]), wanted - distance * Math.Sign(sizes[0]) })
+            int wider = wanted + distance * outward;
+            int narrower = wanted - distance * outward;
+            if (wider != melody && IsInScale(wider, mask))
             {
-                if (candidate != melody && IsInScale(candidate, mask))
-                {
-                    return candidate;
-                }
+                return wider;
+            }
+
+            if (narrower != melody && IsInScale(narrower, mask))
+            {
+                return narrower;
             }
         }
 

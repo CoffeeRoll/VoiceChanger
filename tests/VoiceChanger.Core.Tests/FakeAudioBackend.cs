@@ -102,6 +102,9 @@ internal sealed class FakeOutputStream(string deviceId, AudioFormat format, int 
         return buffer;
     }
 
+    /// <summary>Asks for a buffer full of audio, without making a new buffer.</summary>
+    public void Pull(float[] buffer) => _callback?.Invoke(buffer);
+
     public void Fail(Exception error) => Stopped?.Invoke(this, new AudioStreamStoppedEventArgs(error));
 
     public void Dispose() => IsDisposed = true;
