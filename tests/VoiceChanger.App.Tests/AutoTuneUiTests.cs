@@ -164,6 +164,34 @@ public sealed class AutoTuneUiTests : IDisposable
     }
 
     [AvaloniaFact]
+    public void Harmony_voices_are_set_on_the_card_and_shown_while_singing()
+    {
+        var (window, vm, backend, autoTune) = ShowWithAutoTune(height: 1100);
+        var effect = (AutoTuneEffect)autoTune.Effect;
+        var shown = window.GetVisualDescendants().OfType<ParameterEditor>().Select(e => e.DataContext).OfType<ParameterViewModel>().ToList();
+        Assert.Contains(shown, p => p.Parameter == effect.Harmony);
+        Assert.Contains(shown, p => p.Parameter == effect.SecondHarmony);
+        var level = autoTune.Settings.Single(p => p.Parameter == effect.HarmonyLevel);
+        Assert.False(level.IsAvailable);
+
+        // A third above in A minor.
+        effect.Key.Value = 9;
+        effect.Scale.Value = (int)ScaleType.NaturalMinor;
+        autoTune.Settings.Single(p => p.Parameter == effect.Harmony).SelectedIndex = (int)HarmonyInterval.ThirdAbove;
+        Assert.True(level.IsAvailable);
+        Assert.Contains("harmony 3rd above", autoTune.Summary);
+
+        vm.Start();
+        double phase = 0, time = 0;
+        Sing(vm, backend, _ => 440, 1.0, ref phase, ref time);
+        Assert.Equal("A4", autoTune.OutputNote);
+        Assert.EndsWith("with C5", autoTune.OutputDetail);
+
+        window.Close();
+        vm.Dispose();
+    }
+
+    [AvaloniaFact]
     public void Explains_when_there_is_nothing_to_show()
     {
         var (window, vm, backend, autoTune) = ShowWithAutoTune();

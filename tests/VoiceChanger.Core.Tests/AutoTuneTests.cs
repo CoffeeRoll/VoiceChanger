@@ -501,6 +501,77 @@ public class AutoTuneEffectTests
         Assert.Equal(key, enough.KeyDetection.Key);
     }
 
+    private static void Harmonies(AutoTuneEffect effect, HarmonyInterval first, HarmonyInterval second)
+    {
+        effect.Key.Value = 9;
+        effect.Scale.Value = (int)ScaleType.NaturalMinor;
+        effect.RetuneSpeed.Value = 0;
+        effect.Harmony.Value = (int)first;
+        effect.SecondHarmony.Value = (int)second;
+        effect.HarmonyLevel.Value = -6;
+    }
+
+    [Fact]
+    public void Harmony_voices_sing_the_notes_of_the_scale_and_follow_the_melody()
+    {
+        // In A minor: A3 (a third above is C4, a fifth E4), then C4 (E4 and G4).
+        var (effect, output) = Run(t => t < 1.5 ? 222 : 263, 3, e => Harmonies(e, HarmonyInterval.ThirdAbove, HarmonyInterval.FifthAbove));
+
+        var first = output.AsSpan((int)(0.5 * SampleRate), SampleRate);
+        double lead = ToneAmplitude(first, 220, SampleRate);
+        Assert.InRange(ToneAmplitude(first, 261.63, SampleRate) / lead, 0.3, 0.75);
+        Assert.InRange(ToneAmplitude(first, 329.63, SampleRate) / lead, 0.3, 0.75);
+        Assert.InRange(ToneAmplitude(first, 311.13, SampleRate) / lead, 0, 0.05); // not the minor third D#4
+
+        var second = output.AsSpan(2 * SampleRate, SampleRate);
+        lead = ToneAmplitude(second, 261.63, SampleRate);
+        Assert.InRange(ToneAmplitude(second, 329.63, SampleRate) / lead, 0.3, 0.75);
+        Assert.InRange(ToneAmplitude(second, 392.00, SampleRate) / lead, 0.3, 0.75);
+
+        var reading = effect.Reading;
+        Assert.Equal((60, 64, 67), (reading.TargetNote, reading.HarmonyNote, reading.SecondHarmonyNote));
+    }
+
+    [Fact]
+    public void Harmony_voices_only_sing_where_there_is_a_voice()
+    {
+        // Breath and consonants (here noise) are not doubled: the output is the same as without harmonies.
+        var random = new Random(3);
+        var noise = new float[SampleRate];
+        for (int i = 0; i < noise.Length; i++)
+        {
+            noise[i] = (float)(0.1 * (random.NextDouble() * 2 - 1));
+        }
+
+        float[] Through(bool harmonies)
+        {
+            var effect = new AutoTuneEffect();
+            if (harmonies)
+            {
+                Harmonies(effect, HarmonyInterval.ThirdAbove, HarmonyInterval.OctaveBelow);
+            }
+
+            effect.Prepare(SampleRate, 1);
+            var signal = (float[])noise.Clone();
+            ProcessInBlocks(signal, 1, 480, block => effect.Process(block.Span));
+            return signal;
+        }
+
+        Assert.Equal(Through(harmonies: false), Through(harmonies: true));
+    }
+
+    [Fact]
+    public void Two_harmony_voices_sit_left_and_right_in_stereo()
+    {
+        var (_, output) = Run(_ => 222, 2, e => Harmonies(e, HarmonyInterval.ThirdAbove, HarmonyInterval.FifthAbove), channels: 2);
+
+        var left = Channel(output, 2, 0).AsSpan(SampleRate);
+        var right = Channel(output, 2, 1).AsSpan(SampleRate);
+        Assert.Equal(ToneAmplitude(left, 220, SampleRate), ToneAmplitude(right, 220, SampleRate), 0.001);
+        Assert.True(ToneAmplitude(left, 261.63, SampleRate) > 1.5 * ToneAmplitude(right, 261.63, SampleRate));
+        Assert.True(ToneAmplitude(right, 329.63, SampleRate) > 1.5 * ToneAmplitude(left, 329.63, SampleRate));
+    }
+
     [Fact]
     public void Silence_and_noise_pass_without_correction()
     {

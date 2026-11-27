@@ -259,12 +259,23 @@ Settings:
 | Transpose | Moves the corrected notes up or down by up to an octave. Your voice keeps its character (like the pitch shifter with *Preserve formants*), so an octave down sounds like a deeper voice, not a slowed-down recording. |
 | Voice method | How your voice is shifted: *Pulse* or *Spectral*, the same choice as in the pitch shifter (see [Voice methods](#voice-methods)). Pulse corrects every pulse of your voice right on time and suits transposing down; Spectral suits transposing up. |
 | Tuning (A4) | Reference pitch. Leave it at 440 Hz unless the music is tuned differently (for example 432 Hz). |
+| Harmony, Second harmony | Up to two extra voices that sing along with you: a 3rd, 4th, 5th, 6th or octave above or below the corrected note, on the notes of the scale (see below). *Off* by default. |
+| Harmony level | How loud the harmony voices are next to your voice (−24 to 0 dB, −6 dB by default). |
 
 The style presets (*Pop*, *Hard tune*, *Natural*, *Subtle*) only change the correction settings and
 keep your key and scale. **Hard tune** is the robotic, stepping sound of so much pop and hip hop:
 every note dead flat, and slides and runs jumping from note to note. It sounds best with the song's
 key and scale set (try **Detect key**). *Natural* pulls each note in quickly and then lets its vibrato
 through.
+
+Harmony voices are your own voice shifted once more, to the note of the scale at the chosen interval
+from the note you are corrected to, so they follow the key: in C major a third above C is E and a
+third above D is F. Set the key and scale (or press **Detect key**) first; with *Chromatic* the
+harmonies use major intervals (a third is four semitones). Two voices make a chord of three, for
+example a 3rd and a 5th above. They follow the retune speed of your voice, sing only while you sing
+a note (so breaths and consonants aren't doubled), and in stereo two of them sit to the left and
+right. The card shows the notes they sing next to yours ("with C5, E5"). Each harmony voice takes
+about as much processing as your own.
 
 How notes are chosen: the note you are on only changes once your voice has clearly moved to another
 one. A little vibrato, a scoop into a note or one badly heard pulse doesn't change it, so a held note

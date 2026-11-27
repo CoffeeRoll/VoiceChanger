@@ -64,6 +64,38 @@ public class MusicalScaleTests
         Assert.Equal(71, MusicalScale.Nearest(70.6, cMajor)); // between A and B (A# not allowed)
     }
 
+    [Theory]
+    [InlineData(60, HarmonyInterval.ThirdAbove, 64)] // C: E, a major third
+    [InlineData(62, HarmonyInterval.ThirdAbove, 65)] // D: F, a minor third
+    [InlineData(71, HarmonyInterval.FifthAbove, 77)] // B: F, the only fifth in the key
+    [InlineData(64, HarmonyInterval.SixthAbove, 72)] // E: C
+    [InlineData(65, HarmonyInterval.FourthAbove, 71)] // F: B
+    [InlineData(60, HarmonyInterval.ThirdBelow, 57)] // C: A
+    [InlineData(64, HarmonyInterval.ThirdBelow, 60)] // E: C
+    [InlineData(67, HarmonyInterval.FifthBelow, 60)] // G: C
+    [InlineData(60, HarmonyInterval.OctaveBelow, 48)]
+    [InlineData(67, HarmonyInterval.OctaveAbove, 79)]
+    [InlineData(64, HarmonyInterval.Off, 64)]
+    public void Harmony_notes_follow_the_key(int melody, HarmonyInterval interval, int expected) =>
+        Assert.Equal(expected, MusicalScale.HarmonyNote(melody, MusicalScale.ScaleMask(ScaleType.Major, 0), interval));
+
+    [Fact]
+    public void Harmony_notes_without_a_key_or_with_gaps_in_the_scale()
+    {
+        // All twelve notes: the major intervals.
+        Assert.Equal(64, MusicalScale.HarmonyNote(60, 0xFFF, HarmonyInterval.ThirdAbove));
+        Assert.Equal(69, MusicalScale.HarmonyNote(60, 0xFFF, HarmonyInterval.SixthAbove));
+        Assert.Equal(55, MusicalScale.HarmonyNote(62, 0xFFF, HarmonyInterval.FifthBelow));
+
+        // C major pentatonic has no third above D or E: the nearest note of the scale, G.
+        int pentatonic = MusicalScale.ScaleMask(ScaleType.MajorPentatonic, 0);
+        Assert.Equal(67, MusicalScale.HarmonyNote(62, pentatonic, HarmonyInterval.ThirdAbove));
+        Assert.Equal(67, MusicalScale.HarmonyNote(64, pentatonic, HarmonyInterval.ThirdAbove));
+
+        // A scale of one note harmonises in octaves rather than in unison.
+        Assert.Equal(72, MusicalScale.HarmonyNote(60, 1, HarmonyInterval.ThirdAbove));
+    }
+
     [Fact]
     public void Hysteresis_keeps_the_current_note_near_the_boundary()
     {

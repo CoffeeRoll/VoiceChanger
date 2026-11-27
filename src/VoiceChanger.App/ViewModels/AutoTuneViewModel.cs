@@ -85,6 +85,15 @@ public sealed partial class AutoTuneViewModel : EffectViewModel
                 _ => ScaleName,
             });
             parts.Add(_autoTune.RetuneSpeed.Value <= 0 ? "instant retune" : _autoTune.RetuneSpeed.FormattedValue + " retune");
+            var harmonies = new[] { _autoTune.Harmony, _autoTune.SecondHarmony }
+                .Where(h => h.IntValue != (int)HarmonyInterval.Off)
+                .Select(h => h.FormattedValue)
+                .ToList();
+            if (harmonies.Count > 0)
+            {
+                parts.Add("harmony " + string.Join(" + ", harmonies));
+            }
+
             if (_autoTune.Transpose.IntValue != 0)
             {
                 parts.Add(_autoTune.Transpose.FormattedValue);
@@ -255,6 +264,12 @@ public sealed partial class AutoTuneViewModel : EffectViewModel
         InputDetail = string.Create(culture, $"{reading.InputFrequency:0.0} Hz · {sungCents:+0;-0;0} cents");
         OutputNote = MusicalScale.NoteName(reading.TargetNote);
         OutputDetail = string.Create(culture, $"{MusicalScale.NoteToFrequency(reading.OutputNote, reading.ReferenceA4):0.0} Hz");
+        var harmonyNotes = new[] { reading.HarmonyNote, reading.SecondHarmonyNote }.Where(n => n > 0).Select(MusicalScale.NoteName).ToList();
+        if (harmonyNotes.Count > 0)
+        {
+            OutputDetail += " · with " + string.Join(", ", harmonyNotes);
+        }
+
         CorrectionText = Math.Abs(shift) < 1
             ? string.Create(culture, $"{shift * 100:+0;-0;0} cents")
             : string.Create(culture, $"{shift:+0.0;-0.0} semitones");

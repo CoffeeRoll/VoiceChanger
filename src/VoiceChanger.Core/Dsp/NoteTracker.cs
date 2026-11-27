@@ -34,6 +34,9 @@ public sealed class NoteTracker
 
     private const int Capacity = 64;
 
+    /// <summary>How far behind the latest position asked for a stretch is kept, for other voices that ask a little later.</summary>
+    private const double RetainSeconds = 0.1;
+
     private readonly double _sampleRate;
     private readonly double[] _starts = new double[Capacity];
     private readonly int[] _notes = new int[Capacity];
@@ -159,15 +162,20 @@ public sealed class NoteTracker
 
     /// <summary>
     /// The note the voice is on at a position in the stream (in samples), or <c>null</c> when there
-    /// is no voice there. Positions asked for should not go backwards: what lies behind the last one
-    /// is forgotten.
+    /// is no voice there. The voice being corrected asks with <paramref name="commit"/>: from then
+    /// on, the note before that position no longer changes, and what lies well behind it is
+    /// forgotten. Others (a harmony voice) just look, a little before or after.
     /// </summary>
-    public int? NoteAt(double time)
+    public int? NoteAt(double time, bool commit = true)
     {
-        _queried = Math.Max(_queried, time);
+        if (commit)
+        {
+            _queried = Math.Max(_queried, time);
+        }
 
-        // Segments that a later one has replaced by now can go.
-        while (_count > 1 && _starts[(_first + 1) % Capacity] <= _queried)
+        // Stretches that a later one replaced a while ago can go.
+        double forgotten = _queried - RetainSeconds * _sampleRate;
+        while (_count > 1 && _starts[(_first + 1) % Capacity] <= forgotten)
         {
             _first = (_first + 1) % Capacity;
             _count--;

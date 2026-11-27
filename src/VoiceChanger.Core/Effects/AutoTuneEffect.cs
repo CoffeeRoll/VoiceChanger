@@ -11,6 +11,8 @@ namespace VoiceChanger.Core.Effects;
 /// <param name="TargetNote">The note being corrected to, including the transpose.</param>
 /// <param name="OutputNote">The pitch currently produced, as a fractional MIDI note.</param>
 /// <param name="ReferenceA4">Tuning reference in Hz.</param>
+/// <param name="HarmonyNote">The note the first harmony voice sings, or 0 when it is off or silent.</param>
+/// <param name="SecondHarmonyNote">The note the second harmony voice sings, or 0 when it is off or silent.</param>
 public readonly record struct AutoTuneReading(
     long Sequence,
     bool IsVoiced,
@@ -18,7 +20,9 @@ public readonly record struct AutoTuneReading(
     double InputNote,
     int TargetNote,
     double OutputNote,
-    double ReferenceA4);
+    double ReferenceA4,
+    int HarmonyNote = 0,
+    int SecondHarmonyNote = 0);
 
 /// <summary>What listening for the key of a song has found so far (see <see cref="AutoTuneEffect.StartKeyDetection"/>).</summary>
 /// <param name="IsListening">Whether it is still listening.</param>
@@ -35,6 +39,11 @@ public readonly record struct KeyDetectionStatus(bool IsListening, double Progre
 /// clearly moved to another note, and then from the pulse where the move began, which the tracker has
 /// seen before that pulse is corrected (the shifters report every measurement as they make it).
 /// Listening for a while works out the key of the song (<see cref="StartKeyDetection"/>).
+/// </para>
+/// <para>
+/// Up to two harmony voices sing along: the voice shifted once more, to the note of the scale a
+/// third, a fifth or another interval from the corrected melody note, so that they follow the key.
+/// They are heard only where there is a voice to harmonise, so consonants and breaths aren't doubled.
 /// </para>
 /// <para>
 /// It runs on the voice methods of the pitch shifter (<see cref="VoiceShifterSet"/>), so
@@ -64,6 +73,15 @@ public sealed class AutoTuneEffect : AudioEffect
     /// <summary>How long a note is held before humanize has its full effect.</summary>
     private const double HumanizeRampSeconds = 0.15;
 
+    /// <summary>Harmony voices fade in and out over about this long as the voice starts and stops.</summary>
+    private const double HarmonyFadeSeconds = 0.006;
+
+    /// <summary>In stereo, two harmony voices sit this far left and right (−1 to 1).</summary>
+    private const double HarmonyPan = 0.4;
+
+    /// <summary>Audio is processed in pieces of at most this many frames when harmony voices need a copy of it.</summary>
+    private const int ChunkFrames = 1024;
+
     private const double HoldSeconds = NoteTracker.HoldSeconds;
     private const double ReleaseSeconds = 0.05;
     private const int DisplayPeriods = 4;
@@ -72,6 +90,13 @@ public sealed class AutoTuneEffect : AudioEffect
     private readonly KeyFinder _keyFinder = new();
     private VoiceShifterSet? _voices;
     private NoteTracker? _notes;
+    private HarmonyVoice[] _harmonies = [];
+    private float[] _dry = [];
+    private float[] _wet = [];
+    private long _leadFrames;
+    private bool _harmonyOn;
+    private double _harmonyGain;
+    private double _harmonyTarget;
 
     // Key detection: started and stopped on the UI thread, fed on the audio thread.
     private int _keyGeneration;
@@ -94,6 +119,7 @@ public sealed class AutoTuneEffect : AudioEffect
     private double _tuning;
     private double _applied;
     private double _noteSeconds;
+    private double _timeConstant;
     private double _unvoicedSeconds = HoldSeconds;
     private double _lastGrainTime = double.NaN;
     private bool _voiced;
@@ -141,6 +167,17 @@ public sealed class AutoTuneEffect : AudioEffect
             "reference", "Tuning (A4)", 430, 450, 440, "Hz",
             formatter: v => v.ToString("0", CultureInfo.CurrentCulture) + " Hz",
             description: "Frequency of the A above middle C. Leave at 440 Hz unless the music is tuned differently."));
+        Harmony = AddParameter(EffectParameter.Choice(
+            "harmony", "Harmony", MusicalScale.HarmonyNames,
+            description: "A second voice that sings along with you, a third, a fifth or another interval away, on the notes of the scale. Set the key and scale (or press Detect key) so that it follows the song."));
+        SecondHarmony = AddParameter(EffectParameter.Choice(
+            "harmony2", "Second harmony", MusicalScale.HarmonyNames,
+            description: "Another harmony voice, for a chord of three voices: with a third above as the first, a fifth above here, say."));
+        HarmonyLevel = AddParameter(EffectParameter.Continuous(
+            "harmonyLevel", "Harmony level", -24, 0, -6, "dB", decimals: 1,
+            formatter: v => v.ToString("0.0", CultureInfo.CurrentCulture) + " dB",
+            description: "How loud the harmony voices are next to yours.")
+            .AvailableWhen(() => Harmony.IntValue != 0 || SecondHarmony.IntValue != 0));
 
         // Styles only touch the correction behaviour and keep the chosen key and scale. Hard tune is
         // the robotic, stepping sound of so much pop and hip hop.
@@ -170,6 +207,15 @@ public sealed class AutoTuneEffect : AudioEffect
     public EffectParameter VoiceMethod { get; }
 
     public EffectParameter Reference { get; }
+
+    /// <summary>The first harmony voice (a <see cref="HarmonyInterval"/>).</summary>
+    public EffectParameter Harmony { get; }
+
+    /// <summary>The second harmony voice (a <see cref="HarmonyInterval"/>).</summary>
+    public EffectParameter SecondHarmony { get; }
+
+    /// <summary>Level of the harmony voices next to the lead, in dB.</summary>
+    public EffectParameter HarmonyLevel { get; }
 
     /// <summary>Pitch classes of the selected key and scale, or the custom notes (bit 0 = C).</summary>
     public int ScaleMask => (ScaleType)Scale.IntValue == ScaleType.Custom
@@ -272,6 +318,9 @@ public sealed class AutoTuneEffect : AudioEffect
     {
         _notes = new NoteTracker(SampleRate);
         _voices = new VoiceShifterSet(Channels, SampleRate, Correct, Observe);
+        _harmonies = [new HarmonyVoice(this), new HarmonyVoice(this)];
+        _dry = new float[ChunkFrames * Channels];
+        _wet = new float[ChunkFrames * Channels];
     }
 
     protected override void OnParametersChanged()
@@ -284,12 +333,34 @@ public sealed class AutoTuneEffect : AudioEffect
         }
 
         _notes!.Mask = mask;
-        if (_voices!.Select((VoiceShiftMethod)VoiceMethod.IntValue))
+        var method = (VoiceShiftMethod)VoiceMethod.IntValue;
+        if (_voices!.Select(method))
         {
-            // The new shifter keeps its own time, from zero.
+            // The new shifter keeps its own time, from zero, and the harmonies start again with it.
             _lastGrainTime = double.NaN;
             _notes.Reset();
+            _leadFrames = 0;
+            foreach (var harmony in _harmonies)
+            {
+                harmony.Shifters.Select(method);
+                harmony.Restart(0);
+            }
         }
+
+        // A harmony voice that comes on starts afresh, on the melody's time from now.
+        UpdateHarmony(_harmonies[0], (HarmonyInterval)Harmony.IntValue);
+        UpdateHarmony(_harmonies[1], (HarmonyInterval)SecondHarmony.IntValue);
+        int active = (_harmonies[0].IsOn ? 1 : 0) + (_harmonies[1].IsOn ? 1 : 0);
+        _harmonyOn = active > 0;
+        for (int i = 0, n = 0; i < _harmonies.Length; i++)
+        {
+            if (_harmonies[i].IsOn)
+            {
+                _harmonies[i].SetPan(Channels > 1 && active > 1 ? (n++ == 0 ? -HarmonyPan : HarmonyPan) : 0);
+            }
+        }
+
+        _harmonyTarget = Math.Pow(10, HarmonyLevel.Value / 20);
 
         _retuneSeconds = RetuneSpeed.Value / 1000.0;
         _amount = Amount.Value / 100.0;
@@ -303,6 +374,13 @@ public sealed class AutoTuneEffect : AudioEffect
     {
         _voices?.Reset();
         _notes?.Reset();
+        _leadFrames = 0;
+        foreach (var harmony in _harmonies)
+        {
+            harmony.Restart(0);
+        }
+
+        _harmonyGain = _harmonyTarget;
         _target = null;
         _tuning = 0;
         _applied = _transpose;
@@ -315,8 +393,48 @@ public sealed class AutoTuneEffect : AudioEffect
 
     protected override void ProcessCore(Span<float> interleaved)
     {
-        _voices!.Current.Process(interleaved);
+        if (!_harmonyOn)
+        {
+            _voices!.Current.Process(interleaved);
+            _leadFrames += interleaved.Length / Channels;
+            Publish();
+            return;
+        }
+
+        // The harmony voices shift copies of the input, to add to the corrected melody.
+        int latency = LatencyFrames;
+        for (int start = 0; start < interleaved.Length; start += _dry.Length)
+        {
+            var block = interleaved.Slice(start, Math.Min(_dry.Length, interleaved.Length - start));
+            var dry = _dry.AsSpan(0, block.Length);
+            block.CopyTo(dry);
+            _voices!.Current.Process(block);
+
+            double from = _harmonyGain;
+            _harmonyGain = _harmonyTarget;
+            foreach (var harmony in _harmonies)
+            {
+                if (harmony.IsOn)
+                {
+                    harmony.AddTo(block, dry, _wet, latency, from, _harmonyTarget);
+                }
+            }
+
+            _leadFrames += block.Length / Channels;
+        }
+
         Publish();
+    }
+
+    private void UpdateHarmony(HarmonyVoice harmony, HarmonyInterval interval)
+    {
+        if (interval != HarmonyInterval.Off && !harmony.IsOn)
+        {
+            harmony.Shifters.Select((VoiceShiftMethod)VoiceMethod.IntValue);
+            harmony.Restart(_leadFrames);
+        }
+
+        harmony.Interval = interval;
     }
 
     /// <summary>Every measurement of the voice goes to the note tracker (often well before it is corrected) and to key detection.</summary>
@@ -384,6 +502,7 @@ public sealed class AutoTuneEffect : AudioEffect
         double held = Math.Min(1, _noteSeconds / HumanizeRampSeconds);
         double retune = _retuneSeconds + _humanize * HumanizeSeconds * held;
         double timeConstant = _unvoicedSeconds > HoldSeconds ? Math.Max(retune, ReleaseSeconds) : retune;
+        _timeConstant = retune;
         double step = timeConstant <= 0 ? 1 : 1 - Math.Exp(-seconds / timeConstant);
         _applied += (desired - _applied) * step;
         return Math.Pow(2, _applied / 12);
@@ -407,10 +526,164 @@ public sealed class AutoTuneEffect : AudioEffect
             InputNote: voiced ? MusicalScale.FrequencyToNote(frequency, _reference) : double.NaN,
             TargetNote: voiced && _target is int target ? target + _transpose : 0,
             OutputNote: voiced ? _inputNote + _applied : double.NaN,
-            ReferenceA4: _reference);
+            ReferenceA4: _reference,
+            HarmonyNote: voiced && _harmonyOn ? _harmonies[0].Note : 0,
+            SecondHarmonyNote: voiced && _harmonyOn ? _harmonies[1].Note : 0);
 
         Interlocked.Increment(ref _readingVersion);
         _reading = reading;
         Interlocked.Increment(ref _readingVersion);
+    }
+
+    /// <summary>
+    /// A harmony voice: a copy of the singing shifted to the note of the scale at an interval from the
+    /// corrected melody note (which the melody's note tracker knows), corrected as fast as the melody.
+    /// It is heard only while its grains are voiced, fading in and out, so consonants and breaths
+    /// are not doubled.
+    /// </summary>
+    private sealed class HarmonyVoice
+    {
+        private const int MaxSwitches = 64;
+
+        private readonly AutoTuneEffect _owner;
+        private readonly double[] _switchTimes = new double[MaxSwitches];
+        private readonly bool[] _switchVoiced = new bool[MaxSwitches];
+        private readonly double[] _pan = [1, 1];
+        private int _switchFirst;
+        private int _switchCount;
+        private bool _lastVoiced;
+        private double _applied;
+        private double _lastTime = double.NaN;
+        private double _unvoicedSeconds = HoldSeconds;
+        private double _gate;
+        private long _frames;
+        private long _offset;
+
+        public HarmonyVoice(AutoTuneEffect owner)
+        {
+            _owner = owner;
+            Shifters = new VoiceShifterSet(owner.Channels, owner.SampleRate, Correct);
+        }
+
+        public VoiceShifterSet Shifters { get; }
+
+        public HarmonyInterval Interval { get; set; }
+
+        public bool IsOn => Interval != HarmonyInterval.Off;
+
+        /// <summary>The note it sings (with the transpose), or 0 while it is silent.</summary>
+        public int Note { get; private set; }
+
+        /// <summary>Starts afresh, with the melody <paramref name="leadFrames"/> frames into its own time.</summary>
+        public void Restart(long leadFrames)
+        {
+            Shifters.Current.Reset();
+            _offset = leadFrames;
+            _frames = 0;
+            _switchCount = 0;
+            _lastVoiced = false;
+            _lastTime = double.NaN;
+            _unvoicedSeconds = HoldSeconds;
+            _gate = 0;
+            Note = 0;
+        }
+
+        /// <summary>Where it sits in stereo, from −1 (left) to 1 (right), at the same loudness.</summary>
+        public void SetPan(double pan)
+        {
+            double angle = (pan + 1) * Math.PI / 4;
+            _pan[0] = Math.Sqrt(2) * Math.Cos(angle);
+            _pan[1] = Math.Sqrt(2) * Math.Sin(angle);
+        }
+
+        /// <summary>Shifts a copy of <paramref name="dry"/> and adds it to <paramref name="output"/>, at a level going from one value to another.</summary>
+        public void AddTo(Span<float> output, ReadOnlySpan<float> dry, float[] scratch, int latency, double fromLevel, double toLevel)
+        {
+            int channels = _owner.Channels;
+            var wet = scratch.AsSpan(0, dry.Length);
+            dry.CopyTo(wet);
+            Shifters.Current.Process(wet);
+
+            int frames = dry.Length / channels;
+            double fade = 1 - Math.Exp(-1 / (HarmonyFadeSeconds * _owner.SampleRate));
+            for (int f = 0; f < frames; f++)
+            {
+                // What comes out now was laid down at this position, a latency ago.
+                bool voiced = IsVoicedAt(_frames + f - latency);
+                _gate += ((voiced ? 1 : 0) - _gate) * fade;
+                double gain = _gate * (fromLevel + (toLevel - fromLevel) * (f + 1) / frames);
+                for (int ch = 0; ch < channels; ch++)
+                {
+                    int i = f * channels + ch;
+                    output[i] += (float)(wet[i] * gain * _pan[Math.Min(ch, 1)]);
+                }
+            }
+
+            _frames += frames;
+        }
+
+        private double Correct(double period, double time)
+        {
+            var owner = _owner;
+            double seconds = double.IsNaN(_lastTime) ? 0 : Math.Max(0, time - _lastTime) / owner.SampleRate;
+            _lastTime = time;
+            bool voiced = period > 0;
+            if (voiced != _lastVoiced || _switchCount == 0)
+            {
+                RecordSwitch(time, voiced);
+            }
+
+            if (!voiced)
+            {
+                _unvoicedSeconds += seconds;
+                if (_unvoicedSeconds > HoldSeconds)
+                {
+                    Note = 0;
+                }
+
+                return Math.Pow(2, _applied / 12);
+            }
+
+            // The melody note there, as the melody's note tracker saw it; the harmony note against it.
+            double input = MusicalScale.FrequencyToNote(owner.SampleRate / period, owner._reference);
+            int melody = owner._notes!.NoteAt(time + _offset, commit: false) ?? MusicalScale.Nearest(input, owner._mask);
+            int note = MusicalScale.HarmonyNote(melody, owner._mask, Interval);
+            Note = note + owner._transpose;
+
+            // The melody's correction, moved by the interval; a voice that starts lands on its note.
+            double desired = owner._transpose + owner._amount * (melody - input) + (note - melody);
+            double timeConstant = owner._timeConstant;
+            double step = _unvoicedSeconds > HoldSeconds || timeConstant <= 0 ? 1 : 1 - Math.Exp(-seconds / timeConstant);
+            _applied += (desired - _applied) * step;
+            _unvoicedSeconds = 0;
+            return Math.Pow(2, _applied / 12);
+        }
+
+        private void RecordSwitch(double time, bool voiced)
+        {
+            if (_switchCount == MaxSwitches)
+            {
+                _switchFirst = (_switchFirst + 1) % MaxSwitches;
+                _switchCount--;
+            }
+
+            int index = (_switchFirst + _switchCount) % MaxSwitches;
+            _switchTimes[index] = time;
+            _switchVoiced[index] = voiced;
+            _switchCount++;
+            _lastVoiced = voiced;
+        }
+
+        /// <summary>Whether the grains at a position (which only moves on) are voiced.</summary>
+        private bool IsVoicedAt(double position)
+        {
+            while (_switchCount > 1 && _switchTimes[(_switchFirst + 1) % MaxSwitches] <= position)
+            {
+                _switchFirst = (_switchFirst + 1) % MaxSwitches;
+                _switchCount--;
+            }
+
+            return _switchCount > 0 && _switchTimes[_switchFirst] <= position && _switchVoiced[_switchFirst];
+        }
     }
 }
